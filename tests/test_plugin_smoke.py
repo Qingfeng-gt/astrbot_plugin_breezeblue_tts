@@ -443,6 +443,69 @@ class PluginFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("API Key", result)
         self.assertEqual(event.sent, [])
 
+    async def test_llm_tool_rejects_non_admin_when_admin_only(self):
+        plugin = make_plugin(tool_admin_only=True)
+        calls = []
+
+        async def fake_synthesize(
+            text,
+            umo,
+            platform="",
+            instructions=None,
+        ):
+            calls.append(text)
+            return b"audio"
+
+        plugin._synthesize = fake_synthesize
+        event = FakeEvent(private=False, admin=False)
+
+        result = await plugin.breeze_blue_tts(event, text="你好")
+
+        self.assertIn("管理员", result)
+        self.assertEqual(calls, [])
+        self.assertEqual(event.sent, [])
+
+    async def test_llm_tool_allows_admin_when_admin_only(self):
+        plugin = make_plugin(tool_admin_only=True)
+
+        async def fake_synthesize(
+            text,
+            umo,
+            platform="",
+            instructions=None,
+        ):
+            return b"audio"
+
+        plugin._synthesize = fake_synthesize
+        event = FakeEvent(private=False, admin=True)
+
+        result = await plugin.breeze_blue_tts(event, text="你好")
+
+        self.assertIsNone(result)
+        self.assertEqual(len(event.sent), 1)
+
+    async def test_tts_command_admin_only_does_not_gate_tool(self):
+        plugin = make_plugin(command_admin_only=True)
+
+        async def fake_synthesize(
+            text,
+            umo,
+            platform="",
+            instructions=None,
+        ):
+            return b"audio"
+
+        plugin._synthesize = fake_synthesize
+
+        command_event = FakeEvent("/tts 你好", private=False, admin=False)
+        results = [result async for result in plugin.tts_command(command_event)]
+        self.assertEqual(results[0][0], "plain")
+        self.assertIn("管理员", results[0][1])
+
+        tool_event = FakeEvent(private=False, admin=False)
+        self.assertIsNone(await plugin.breeze_blue_tts(tool_event, text="你好"))
+        self.assertEqual(len(tool_event.sent), 1)
+
     async def test_llm_tool_maps_breeze_error(self):
         plugin = make_plugin()
 
@@ -563,15 +626,32 @@ class ClientHTTPTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.captured = {}
+        self.leak_hits = []
+
+        async def leak_handler(request):
+            self.leak_hits.append(
+                {"path": request.path, "headers": dict(request.headers)}
+            )
+            return web.Response(body=b"leaked")
+
+        leak_app = web.Application()
+        leak_app.router.add_route("*", "/{tail:.*}", leak_handler)
+        self.leak_server = TestServer(leak_app)
+        await self.leak_server.start_server()
+        self.leak_url = str(self.leak_server.make_url("/leak"))
 
         async def tts_handler(request):
+            voice_id = request.match_info["voice_id"]
+            if voice_id == "voc_redirect_same":
+                raise web.HTTPFound(location="/v1/text-to-speech/voc_redirected")
+            if voice_id == "voc_redirect_cross":
+                raise web.HTTPFound(location=self.leak_url)
             self.captured["tts"] = {
-                "voice_id": request.match_info["voice_id"],
+                "voice_id": voice_id,
                 "headers": dict(request.headers),
                 "query": dict(request.query),
                 "json": await request.json(),
             }
-            voice_id = request.match_info["voice_id"]
             if voice_id == "voc_missing":
                 return web.json_response(
                     {
@@ -614,9 +694,19 @@ class ClientHTTPTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
 
+        async def redirect_voices_handler(request):
+            raise web.HTTPFound(location=self.leak_url)
+
+        async def redirected_audio_handler(request):
+            return web.Response(body=b"redirected-audio")
+
         app = web.Application()
         app.router.add_post("/v1/text-to-speech/{voice_id}", tts_handler)
+        app.router.add_get(
+            "/v1/text-to-speech/voc_redirected", redirected_audio_handler
+        )
         app.router.add_get("/v1/voices", voices_handler)
+        app.router.add_get("/redirect/v1/voices", redirect_voices_handler)
         self.server = TestServer(app)
         await self.server.start_server()
         self.session = aiohttp.ClientSession()
@@ -628,6 +718,7 @@ class ClientHTTPTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.session.close()
+        await self.leak_server.close()
         await self.server.close()
 
     async def test_synthesize_request_and_response(self):
@@ -666,6 +757,37 @@ class ClientHTTPTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(context.exception.status, 404)
         self.assertIn("voice_not_found", str(context.exception))
+
+    async def test_synthesize_follows_same_origin_redirect(self):
+        audio, history_id = await self.client.synthesize(
+            plugin_main.TtsRequest(text="你好", voice_id="voc_redirect_same")
+        )
+
+        self.assertEqual(audio, b"redirected-audio")
+        self.assertIsNone(history_id)
+
+    async def test_synthesize_refuses_cross_origin_redirect(self):
+        with self.assertRaises(plugin_main.BreezeBlueError) as context:
+            await self.client.synthesize(
+                plugin_main.TtsRequest(text="你好", voice_id="voc_redirect_cross")
+            )
+
+        self.assertIn("跨站重定向", str(context.exception))
+        # The API key must never reach the other origin.
+        self.assertEqual(self.leak_hits, [])
+
+    async def test_list_voices_refuses_cross_origin_redirect(self):
+        client = plugin_main.BreezeBlueClient(
+            "brz_test",
+            str(self.server.make_url("/redirect")).rstrip("/"),
+            self.session,
+        )
+
+        with self.assertRaises(plugin_main.BreezeBlueError) as context:
+            await client.list_voices()
+
+        self.assertIn("跨站重定向", str(context.exception))
+        self.assertEqual(self.leak_hits, [])
 
     async def test_list_voices_request(self):
         data = await self.client.list_voices(search="女声", language_code="zh", limit=5)

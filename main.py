@@ -27,7 +27,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 
 import aiohttp
 from astrbot.api import AstrBotConfig, logger
@@ -59,6 +59,9 @@ _VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,128}$")
 _LANGUAGE_CODE_RE = re.compile(r"^[A-Za-z]{2}$")
 _OUTPUT_FORMAT_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 
+_MAX_REDIRECTS = 3
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
 
 class _NapCatPassthroughRecord(Record):
     """Record that hands its base64 payload to NapCat unchanged.
@@ -80,6 +83,19 @@ class _NapCatPassthroughRecord(Record):
 # ---------------------------------------------------------------------------
 # Breeze Blue API client
 # ---------------------------------------------------------------------------
+
+
+def _origin(url: str) -> tuple[str, str, int]:
+    """Return ``(scheme, host, port)`` so redirects can be origin-checked."""
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = {"http": 80, "https": 443}.get(scheme, 0)
+    return scheme, (parsed.hostname or "").lower(), port
 
 
 class BreezeBlueError(Exception):
@@ -155,8 +171,65 @@ class BreezeBlueClient:
     def _headers(self) -> dict[str, str]:
         return {
             "xi-api-key": self.api_key,
-            "user-agent": "astrbot-plugin-breezeblue-tts/1.2.1",
+            "user-agent": "astrbot-plugin-breezeblue-tts/1.2.2",
         }
+
+    async def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        params: dict[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[int, Any, bytes]:
+        """Send a request without forwarding the API key to another origin.
+
+        aiohttp follows redirects automatically and keeps all headers, so a
+        redirect to a different host would carry ``xi-api-key`` along. Follow
+        redirects manually and only while they stay on the configured API
+        origin; refuse cross-origin ones.
+        """
+        allowed_origin = _origin(self.base_url)
+        current_method = method
+        current_url = url
+        current_params = params
+        current_payload = payload
+
+        for _ in range(_MAX_REDIRECTS + 1):
+            async with self._session.request(
+                current_method,
+                current_url,
+                params=current_params,
+                json=current_payload,
+                headers=headers,
+                allow_redirects=False,
+            ) as response:
+                body = await response.read()
+                location = response.headers.get("Location")
+                if response.status not in _REDIRECT_STATUSES or not location:
+                    return response.status, response.headers, body
+
+                next_url = urljoin(str(response.url), location)
+                target_origin = _origin(next_url)
+                if target_origin != allowed_origin:
+                    raise BreezeBlueError(
+                        "Breeze Blue 返回了跨站重定向"
+                        f"（{target_origin[0]}://{target_origin[1]}），"
+                        "为保护 API Key 已拒绝跟随。请检查 api_base 配置。"
+                    )
+
+                # A redirect URL carries its own query; do not re-append ours.
+                current_params = None
+                if response.status == 303 or (
+                    response.status in (301, 302) and current_method != "GET"
+                ):
+                    # Follow the standard POST -> GET rewrite; 307/308 keep it.
+                    current_method = "GET"
+                    current_payload = None
+                current_url = next_url
+
+        raise BreezeBlueError("Breeze Blue 返回了过多重定向，已停止请求。")
 
     async def synthesize(self, request: TtsRequest) -> tuple[bytes, str | None]:
         """Return ``(audio_bytes, history_item_id)``.
@@ -168,24 +241,25 @@ class BreezeBlueClient:
         headers = {**self._headers, "accept": "audio/*"}
 
         try:
-            async with self._session.post(
+            status, response_headers, body = await self._request(
+                "POST",
                 url,
                 params=params,
-                json=request.payload(),
+                payload=request.payload(),
                 headers=headers,
-            ) as response:
-                body = await response.read()
-                if response.status != 200:
-                    raise self._error(response.status, response.headers, body)
-                if not body:
-                    raise BreezeBlueError("Breeze Blue 返回了空音频。", status=200)
-                return body, response.headers.get("history-item-id")
+            )
         except BreezeBlueError:
             raise
         except asyncio.TimeoutError as exc:
             raise BreezeBlueError("请求 Breeze Blue 超时，请稍后重试。") from exc
         except aiohttp.ClientError as exc:
             raise BreezeBlueError(f"无法连接 Breeze Blue：{exc}") from exc
+
+        if status != 200:
+            raise self._error(status, response_headers, body)
+        if not body:
+            raise BreezeBlueError("Breeze Blue 返回了空音频。", status=200)
+        return body, response_headers.get("history-item-id")
 
     async def list_voices(
         self,
@@ -204,24 +278,28 @@ class BreezeBlueClient:
         url = f"{self.base_url}/v1/voices"
         headers = {**self._headers, "accept": "application/json"}
         try:
-            async with self._session.get(
-                url, params=params, headers=headers
-            ) as response:
-                body = await response.read()
-                if response.status != 200:
-                    raise self._error(response.status, response.headers, body)
-                data = json.loads(body.decode("utf-8"))
-                if not isinstance(data, dict):
-                    raise BreezeBlueError("Breeze Blue 返回了无法解析的语音列表。")
-                return data
+            status, response_headers, body = await self._request(
+                "GET",
+                url,
+                params=params,
+                headers=headers,
+            )
         except BreezeBlueError:
             raise
         except asyncio.TimeoutError as exc:
             raise BreezeBlueError("请求 Breeze Blue 超时，请稍后重试。") from exc
         except aiohttp.ClientError as exc:
             raise BreezeBlueError(f"无法连接 Breeze Blue：{exc}") from exc
+
+        if status != 200:
+            raise self._error(status, response_headers, body)
+        try:
+            data = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise BreezeBlueError("Breeze Blue 返回了无法解析的响应。") from exc
+        if not isinstance(data, dict):
+            raise BreezeBlueError("Breeze Blue 返回了无法解析的语音列表。")
+        return data
 
     @staticmethod
     def _error(
@@ -357,7 +435,7 @@ def _truthy(value: Any) -> bool:
     PLUGIN_NAME,
     "Qingfeng-gt",
     "使用 Breeze Blue（Breeze TTS 2）为 AstrBot 提供文字转语音。",
-    "v1.2.1",
+    "v1.2.2",
 )
 class BreezeBlueTTSPlugin(Star):
     def __init__(
@@ -446,6 +524,9 @@ class BreezeBlueTTSPlugin(Star):
 
     def _command_admin_only(self) -> bool:
         return self._get_bool("command_admin_only", False)
+
+    def _tool_admin_only(self) -> bool:
+        return self._get_bool("tool_admin_only", False)
 
     def _session_settings_admin_only(self) -> bool:
         return self._get_bool("session_settings_admin_only", True)
@@ -878,6 +959,9 @@ class BreezeBlueTTSPlugin(Star):
             text(string): 要朗读的最终文本，只包含角色要说的话，不要包含舞台说明。
             instructions(string): 与 text 同语言的语气/情绪/语速/风格指令；无要求留空。
         """
+        if self._tool_admin_only() and not event.is_admin():
+            return "该语音工具仅限 AstrBot 管理员使用，请勿重试。"
+
         if not self._api_key():
             return self._missing_api_key_message()
 

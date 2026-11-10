@@ -56,6 +56,8 @@
 
 默认情况下，群聊里只有 AstrBot 管理员能修改会话设置（`session_settings_admin_only`），私聊不受限制。
 
+`/tts` 指令和 LLM 语音工具分别由 `command_admin_only` 与 `tool_admin_only` 控制，两者相互独立：只开启 `command_admin_only` 时，模型仍可以通过 `breeze_blue_tts` 工具为普通用户合成语音。若希望完全避免普通用户消耗 API 额度，请同时开启两项。
+
 ## 配置
 
 所有配置都可以在 WebUI 中修改，修改后重载插件生效。
@@ -80,7 +82,8 @@
 | `max_concurrent` | int | `2` | 同时进行的合成请求数。 |
 | `tts_send_text` | bool | `false` | `/tts` 是否同时发送原文。 |
 | `session_settings_admin_only` | bool | `true` | 群聊中仅管理员可改会话设置。 |
-| `command_admin_only` | bool | `false` | `/tts` 仅限管理员使用，避免普通用户消耗额度。 |
+| `command_admin_only` | bool | `false` | `/tts` 仅限管理员使用，避免普通用户消耗额度。不影响 LLM 语音工具。 |
+| `tool_admin_only` | bool | `false` | `breeze_blue_tts` 工具仅限管理员使用，避免普通用户通过模型调用消耗额度。 |
 | `voice_list_limit` | int | `10` | `/tts_voice list` 显示条数。 |
 
 ## NapCat / QQ 语音
@@ -133,6 +136,8 @@ AstrBot 的 `aiocqhttp` 适配器会把 `Record` 转成 WAV，再交给 NapCat�
 ```
 
 模型应根据上下文生成 `instructions`（描述这句话应有的情绪、语气和节奏），而不是照抄用户原话。工具会合成并直接发送语音；调用成功后不需要再重复朗读同一段文字。`instructions` 是随每次文本一起传给 Breeze Blue 的，配置里的 `instructions` 只在工具没有提供时作为默认值。如果模型不调用工具，可以在人格/系统提示词中明确要求“需要语音时使用 `breeze_blue_tts` 工具”，并确认当前模型提供商/Agent 已启用工具调用。
+
+如果希望只有 AstrBot 管理员能触发语音合成，请开启 `tool_admin_only`；它和只限制 `/tts` 的 `command_admin_only` 相互独立。
 
 ## WebUI 音色选择
 
@@ -205,7 +210,7 @@ Content-Type: application/json
 
 ## 开发与测试
 
-插件附带了 29 个离线测试：使用假的 `astrbot` 模块和本地 aiohttp 测试服务器，覆盖文本分段、请求体、HTTP 请求/响应、错误映射、指令、LLM 工具、WebUI 音色 API 和 NapCat 音频模式，不需要 AstrBot 实例或真实 API Key。
+插件附带了 35 个离线测试：使用假的 `astrbot` 模块和本地 aiohttp 测试服务器，覆盖文本分段、请求体、HTTP 请求/响应、重定向防护、错误映射、指令、LLM 工具权限、WebUI 音色 API 和 NapCat 音频模式，不需要 AstrBot 实例或真实 API Key。
 
 ```bash
 uv run --python 3.13 --with aiohttp --no-project python tests/test_plugin_smoke.py

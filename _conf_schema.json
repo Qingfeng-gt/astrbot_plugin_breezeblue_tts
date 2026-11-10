@@ -173,7 +173,13 @@
     "description": "仅管理员可使用 /tts",
     "type": "bool",
     "default": false,
-    "hint": "开启后 /tts 指令仅限 AstrBot 管理员使用，避免普通用户消耗 API 额度。"
+    "hint": "开启后 /tts 指令仅限 AstrBot 管理员使用，避免普通用户消耗 API 额度。该开关不影响 LLM 语音工具，如需一并限制请开启「仅管理员可使用语音工具」。"
+  },
+  "tool_admin_only": {
+    "description": "仅管理员可使用语音工具",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后 breeze_blue_tts 工具仅限 AstrBot 管理员使用，防止普通用户通过模型调用消耗 API 额度。与「仅管理员可使用 /tts」相互独立。"
   },
   "voice_list_limit": {
     "description": "音色列表条数",
